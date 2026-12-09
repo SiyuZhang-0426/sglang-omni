@@ -153,5 +153,37 @@ Without image in modalities the model answers in text, with the checkpoint's cha
 | `timestep_shift`, `enable_timestep_shift` | `3.0`, `true` | Timestep schedule shift. |
 | `t_eps` | `0.02` | Lower bound of 1 - t in the velocity. |
 | `max_images` | `10` | Images per answer; the answer ends when the model starts one more. |
+| `tacache` | `false` | Skip denoising steps with the stage's TACache table (see TACache). |
 
 A system message replaces the default interleave system prompt of the U1 interleave example; the unconditional caches keep the model's own. An answer ends at the end of turn, at max_tokens text tokens, or when the model starts an image beyond max_images. Each GPU replica answers one request at a time. Segments reach the client when the answer completes.
+
+## TACache
+
+TACache (trajectory-aware caching) skips whole denoising steps without training. A few calibration generations record, at every step of the Euler schedule, how fast the guided velocity changes its norm and how far its direction turns. The skip table built from them allows, after each computed step, a bounded run of following steps that reuse an extrapolation of the last computed velocity instead of running the model; both guidance branches are skipped. The first two and the last two steps always run the model.
+
+Calibrate with the serving checkpoint, resolution, guidance settings and timestep schedule. Each line of the prompt file is one prompt; interleave mode runs them as interleave requests and records every image they draw.
+
+```bash
+python examples/sensenova_u1/calibrate_tacache.py --model-path /path/to/SenseNova-U1-8B-MoT \
+  --prompts calibration_prompts.txt --mode t2i --width 2048 --height 2048 --output-dir tacache_2048
+```
+
+It writes `calibration_records.json` and one table per preset. `safe` (`tau_k` 0.02, `tau_theta` 0.2, at most 4 skipped steps) runs the model on 16 of 50 steps, `mild` (0.03, 0.3, 6) on 12 of 50.
+
+For text-to-image, set the table for the generation stage. It cannot be combined with Cache-DiT. Dynamic batches with multiple prompts, requests with a different step count or timestep shift, and requests with guidance above 1 and a non-default `cfg_norm` or `cfg_interval` run every step.
+
+```yaml
+stages:
+  generation:
+    env:
+      SGLANG_OMNI_SENSENOVA_TACACHE_TABLE: tacache_2048/mild.json
+```
+
+For interleaved generation, pass the table to the stage factory; requests opt in with `stage_params.interleave.tacache: true`. A request whose `num_steps` or `timestep_shift` differs from the table's schedule fails before it decodes.
+
+```yaml
+stages:
+  interleave:
+    factory:
+      tacache_table: tacache_1920/mild.json
+```

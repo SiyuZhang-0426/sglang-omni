@@ -25,6 +25,14 @@ from sglang_omni.models.sensenova_u1.native.image_edit import (
     smart_resize,
 )
 from sglang_omni.models.sensenova_u1.native.options import RESOLUTION_ALIGNMENT
+from sglang_omni.models.sensenova_u1.tacache import (
+    CalibrationRecord,
+    CalibrationRecorder,
+    SkipTable,
+    StepPolicy,
+    VelocityExtrapolator,
+)
+from sglang_omni.pipeline.umm import UMMRequestError
 from sglang_omni.vendor.sensenova_u1.conversation import get_conv_template
 from sglang_omni.vendor.sensenova_u1.image_edit import (
     IMAGENET_MEAN,
@@ -99,6 +107,8 @@ class ImageOptions:
     cfg_interval: tuple[float, float]
     t_eps: float
     max_images: int
+    # Skips denoising steps with TACache when set.
+    skip_table: SkipTable | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -239,6 +249,8 @@ class InterleaveGenerator:
         self.merge_size = int(1 / model.downsample_ratio)
         vision_config = model.config.vision_config
         self.understanding_pixels = (vision_config.min_pixels, vision_config.max_pixels)
+        # When set, every image records its guided velocities here instead of skipping steps.
+        self.calibration_records: list[CalibrationRecord] | None = None
 
     def prefill(
         self, query: str, images: list[Image.Image], min_pixels: int, max_pixels: int
@@ -300,6 +312,17 @@ class InterleaveGenerator:
         assert request.prompt.count(IMAGE_PLACEHOLDER) == len(
             request.images
         ), "every input image needs its placeholder in the prompt"
+        image_options = request.image_options
+        if (
+            image_options is not None
+            and image_options.skip_table is not None
+            and not image_options.skip_table.fits(self.schedule(image_options).tolist())
+        ):
+            raise UMMRequestError(
+                "the TACache table was calibrated on another schedule; recalibrate for these steps and shift"
+            )
+        else:
+            pass
         if request.image_options is None:
             min_pixels, max_pixels = self.understanding_pixels
         else:
@@ -321,7 +344,6 @@ class InterleaveGenerator:
             request.seed,
         )
         token = sampler(logits)
-        image_options = request.image_options
         stop_tokens = (
             {self.tokens.end_of_turn}
             if image_options is None
@@ -488,6 +510,18 @@ class InterleaveGenerator:
         stepper.close()
         return position
 
+    def schedule(self, options: ImageOptions) -> torch.Tensor:
+        """The num_steps + 1 Euler timesteps of one image."""
+        timesteps = torch.linspace(
+            0.0, 1.0, options.num_steps + 1, device=self.model.device
+        )
+        if options.enable_timestep_shift:
+            return self.model._apply_time_schedule(
+                timesteps, options.timestep_shift
+            )  # noqa: leading-underscore  # upstream spelling, or the public name is already taken
+        else:
+            return timesteps
+
     def denoise(
         self,
         options: ImageOptions,
@@ -562,16 +596,23 @@ class InterleaveGenerator:
         }
         for branch_cache in caches.values():
             prepare_flash_kv_cache(branch_cache, current_len=image_tokens, batch_size=1)
-        timesteps = torch.linspace(0.0, 1.0, options.num_steps + 1, device=model.device)
-        if options.enable_timestep_shift:
-            timesteps = model._apply_time_schedule(
-                timesteps, options.timestep_shift
-            )  # noqa: leading-underscore  # upstream spelling, or the public name is already taken
-        else:
-            pass
+        timesteps = self.schedule(options)
         timestep_values = timesteps.tolist()
+        policy: StepPolicy | None
+        if self.calibration_records is not None:
+            self.calibration_records.append(CalibrationRecord())
+            policy = CalibrationRecorder(self.calibration_records[-1], timestep_values)
+        elif options.skip_table is not None:
+            policy = VelocityExtrapolator(options.skip_table, timestep_values)
+        else:
+            policy = None
         for step in range(options.num_steps):
             t = timesteps[step]
+            if policy is not None and policy.can_skip(step):
+                latents = latents + (timesteps[step + 1] - t) * policy.extrapolate(step)
+                continue
+            else:
+                pass
             pixels = model.unpatchify(
                 latents, latent_patch, options.height, options.width
             )
@@ -614,6 +655,10 @@ class InterleaveGenerator:
                 or self.uses_guidance(options, timestep_values[step])
             }
             velocity = self.guided_velocity(options, velocities, timestep_values[step])
+            if policy is not None:
+                policy.observe(step, velocity)
+            else:
+                pass
             latents = latents + (timesteps[step + 1] - t) * velocity
         for branch_cache in caches.values():
             clear_flash_kv_cache(branch_cache)

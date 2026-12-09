@@ -2,9 +2,12 @@
 """Execute native SenseNova image generation."""
 from __future__ import annotations
 
+import logging
+import os
 from dataclasses import dataclass
 
 import torch
+from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineStage
@@ -25,8 +28,18 @@ from sglang_omni.models.sensenova_u1.native.options import (
     SENSENOVA_U1_REQUEST_EXTRA_KEY,
     ClassifierFreeGuidanceNormalization,
 )
+from sglang_omni.models.sensenova_u1.tacache import (
+    SkipTable,
+    VelocityExtrapolator,
+    guided_velocity_hook,
+)
 from sglang_omni.vendor.sensenova_u1.image_edit import it2i_generate
 from sglang_omni.vendor.sensenova_u1.modeling_neo_chat import NEOChatModel
+
+logger = logging.getLogger(__name__)
+
+# Path of a TACache skip table; text-to-image requests then skip denoising steps.
+TACACHE_TABLE_ENV = "SGLANG_OMNI_SENSENOVA_TACACHE_TABLE"
 
 
 @dataclass(frozen=True)
@@ -65,6 +78,76 @@ class SenseNovaU1GenerationStage(PipelineStage):
         self.model: NEOChatModel = model
         self.tokenizer: PreTrainedTokenizerBase = tokenizer
         self.cache_dit: SenseNovaCacheDit = SenseNovaCacheDit()
+        table_path = os.environ.get(TACACHE_TABLE_ENV)
+        if table_path and envs.SGLANG_CACHE_DIT_ENABLED:
+            raise ValueError(
+                f"{TACACHE_TABLE_ENV} and SGLANG_CACHE_DIT_ENABLED both cache denoising steps; set one of them"
+            )
+        else:
+            self.skip_table: SkipTable | None = (
+                SkipTable.load(table_path) if table_path else None
+            )
+
+    def velocity_extrapolator(
+        self, batch: Req, generation_options: SenseNovaU1GenerationOptions
+    ) -> VelocityExtrapolator | None:
+        """TACache for one text-to-image request, or None to run every step.
+
+        Requests with Cache-DiT, non-default guidance normalization or
+        interval, or a different schedule run every step.
+        """
+        if (
+            self.skip_table is None
+            or self.cache_dit.active_key is not None
+            or (
+                float(batch.guidance_scale) > 1
+                and (
+                    generation_options.cfg_norm != DEFAULT_CFG_NORM
+                    or generation_options.cfg_interval != DEFAULT_CFG_INTERVAL
+                )
+            )
+        ):
+            return None
+        else:
+            pass
+        timesteps = torch.linspace(0.0, 1.0, int(batch.num_inference_steps) + 1)
+        if generation_options.enable_timestep_shift:
+            timesteps = self.model._apply_time_schedule(  # noqa: leading-underscore  # upstream spelling, or the public name is already taken
+                timesteps, generation_options.timestep_shift
+            )
+        else:
+            pass
+        if self.skip_table.fits(timesteps.tolist()):
+            return VelocityExtrapolator(self.skip_table, timesteps.tolist())
+        else:
+            logger.info(
+                f"TACache off for a {int(batch.num_inference_steps)}-step request: "
+                f"the table covers {len(self.skip_table.timesteps)} steps of another schedule"
+            )
+            return None
+
+    def text_to_image(
+        self,
+        batch: Req,
+        generation_options: SenseNovaU1GenerationOptions,
+        prompt_count: int,
+        seed: int | list[int],
+    ) -> torch.Tensor | tuple[torch.Tensor, str]:
+        return self.model.t2i_generate(
+            self.tokenizer,
+            batch.prompt,
+            image_size=(int(batch.width), int(batch.height)),
+            cfg_scale=float(batch.guidance_scale),
+            cfg_norm=generation_options.cfg_norm,
+            timestep_shift=generation_options.timestep_shift,
+            enable_timestep_shift=generation_options.enable_timestep_shift,
+            cfg_interval=generation_options.cfg_interval,
+            num_steps=int(batch.num_inference_steps),
+            batch_size=prompt_count,
+            t_eps=generation_options.t_eps,
+            think_mode=generation_options.think_mode,
+            seed=seed,
+        )
 
     @property
     def role_affinity(self) -> RoleType:
@@ -138,6 +221,11 @@ class SenseNovaU1GenerationStage(PipelineStage):
             ),
             cfg_interval=generation_options.cfg_interval,
         )
+        extrapolator = (
+            None
+            if edit_options is not None or prompt_count > 1
+            else self.velocity_extrapolator(batch, generation_options)
+        )
         if edit_options is not None:
             model_device = self.model.device
             device_module = torch.get_device_module(model_device)
@@ -163,21 +251,16 @@ class SenseNovaU1GenerationStage(PipelineStage):
                     t_eps=generation_options.t_eps,
                     memory_budget_bytes=free_memory_bytes + reusable_memory_bytes,
                 )
+        elif extrapolator is not None:
+            with guided_velocity_hook(
+                self.model, extrapolator, float(batch.guidance_scale)
+            ):
+                generation_result = self.text_to_image(
+                    batch, generation_options, prompt_count, seed
+                )
         else:
-            generation_result = self.model.t2i_generate(
-                self.tokenizer,
-                batch.prompt,
-                image_size=(int(batch.width), int(batch.height)),
-                cfg_scale=float(batch.guidance_scale),
-                cfg_norm=generation_options.cfg_norm,
-                timestep_shift=generation_options.timestep_shift,
-                enable_timestep_shift=generation_options.enable_timestep_shift,
-                cfg_interval=generation_options.cfg_interval,
-                num_steps=int(batch.num_inference_steps),
-                batch_size=prompt_count,
-                t_eps=generation_options.t_eps,
-                think_mode=generation_options.think_mode,
-                seed=seed,
+            generation_result = self.text_to_image(
+                batch, generation_options, prompt_count, seed
             )
         think_text = None
         if generation_options.think_mode:

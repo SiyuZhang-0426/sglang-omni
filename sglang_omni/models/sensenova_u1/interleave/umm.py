@@ -62,6 +62,8 @@ class InterleaveStageParams(BaseModel):
     t_eps: float = Field(default=0.02, ge=0)
     max_images: int = Field(default=10, ge=1, le=32)
     think_mode: bool = True
+    # Skip denoising steps with the server's TACache table.
+    tacache: bool = False
 
     @field_validator("image_size")
     @classmethod
@@ -96,6 +98,7 @@ class ImageFields(TypedDict):
     cfg_interval: list[float]
     t_eps: float
     max_images: int
+    tacache: bool
 
 
 class InterleavePhaseInput(TypedDict):
@@ -293,6 +296,7 @@ def phase_input(
             cfg_interval=list(options.cfg_interval),
             t_eps=options.t_eps,
             max_images=options.max_images,
+            tacache=options.tacache,
         )
     else:
         default_system_message = ""

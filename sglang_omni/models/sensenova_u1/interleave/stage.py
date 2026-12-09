@@ -40,6 +40,7 @@ from sglang_omni.models.sensenova_u1.native.image_edit import (
     smart_resize,
 )
 from sglang_omni.models.sensenova_u1.native.options import RESOLUTION_ALIGNMENT
+from sglang_omni.models.sensenova_u1.tacache import SkipTable
 from sglang_omni.pipeline.umm import UMMRequestError
 from sglang_omni.proto import StagePayload
 from sglang_omni.scheduling.simple_scheduler import SimpleScheduler
@@ -100,8 +101,13 @@ def output_size(images: list[Image.Image]) -> tuple[int, int]:
 
 
 class InterleaveRunner:
-    def __init__(self, model_path: str, gpu_id: int | None) -> None:
+    def __init__(
+        self, model_path: str, gpu_id: int | None, tacache_table: str | None
+    ) -> None:
         register()
+        self.skip_table = (
+            None if tacache_table is None else SkipTable.load(tacache_table)
+        )
         if torch.cuda.is_available():
             # Replicas see every card, so each one must select the card it was placed on.
             device = torch.device(
@@ -133,6 +139,16 @@ class InterleaveRunner:
             f"{time.perf_counter() - started:.1f} s with {type(decoder).__name__}"
         )
 
+    def tacache_table(self, requested: bool) -> SkipTable | None:
+        if not requested:
+            return None
+        elif self.skip_table is None:
+            raise UMMRequestError(
+                "this server has no TACache table; set stages.interleave.factory.tacache_table"
+            )
+        else:
+            return self.skip_table
+
     def run(self, phase: InterleavePhaseInput) -> InterleavePhaseResult:
         started = time.perf_counter()
         images = [decode_image(url) for url in phase["images"]]
@@ -157,6 +173,7 @@ class InterleaveRunner:
                 cfg_interval=(interval_start, interval_end),
                 t_eps=image_fields["t_eps"],
                 max_images=image_fields["max_images"],
+                skip_table=self.tacache_table(image_fields["tacache"]),
             )
         result = self.generator.generate(
             GenerationRequest(
@@ -193,9 +210,10 @@ class InterleaveRunner:
 
 
 def create_interleave_scheduler(
-    model_path: str, *, gpu_id: int | None = None
+    model_path: str, *, gpu_id: int | None = None, tacache_table: str | None = None
 ) -> SimpleScheduler[StagePayload, StagePayload]:
-    runner = InterleaveRunner(model_path, gpu_id)
+    """tacache_table, a skip table from examples/sensenova_u1/calibrate_tacache.py, lets requests set stage_params.interleave.tacache."""
+    runner = InterleaveRunner(model_path, gpu_id, tacache_table)
 
     def compute(payload: StagePayload) -> StagePayload:
         return StagePayload(
